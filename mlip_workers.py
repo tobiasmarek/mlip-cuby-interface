@@ -12,6 +12,8 @@ from typing import Any, Dict, Optional, Tuple
 class MLIPWorker(abc.ABC):
     """Abstract model worker API shared by all backends."""
 
+    supports_precision = False
+
     def __init__(
         self,
         model_path: str,
@@ -19,12 +21,21 @@ class MLIPWorker(abc.ABC):
         sp_only: bool = False,
         cpu_threads: int = 0,
         cuda_memory_fraction: Optional[float] = None,
+        precision: str = "auto",
     ) -> None:
         self.model_path = model_path
         self.device = device
         self.sp_only = sp_only
         self.cpu_threads = cpu_threads
         self.cuda_memory_fraction = cuda_memory_fraction
+        if precision not in ("auto", "32", "64"):
+            raise ValueError(f"Unsupported MLIP precision: {precision}")
+        self.precision = precision
+        if precision != "auto" and not self.supports_precision:
+            raise ValueError(
+                f"{type(self).__name__} does not support mlip_precision={precision}; "
+                "use mlip_precision=auto"
+            )
         # TODO: Add unit conversion here?
         # TODO: Add restrictions on allowed elements here?
         # TODO: Add versions to each worker
@@ -105,6 +116,7 @@ class TorchBackedMLIPWorker(MLIPWorker):
 ################################################################################
 
 class TorchMDNetWorker(TorchBackedMLIPWorker):
+    supports_precision = True
     KJ_TO_KCAL = 1.0 / 4.184
     ATOMTYPES = {
         "Br": 1,
@@ -130,7 +142,9 @@ class TorchMDNetWorker(TorchBackedMLIPWorker):
 
         runtime_device = self.setup_torch_runtime(torch)
         self._runtime_device = torch.device(runtime_device)
-        self._model = load_model(self.model_path, derivative=not self.sp_only)
+        precision = 32 if self.precision == "auto" else int(self.precision)
+        self._torch_geom_precision = self._torch.float32 if precision == 32 else self._torch.float64
+        self._model = load_model(self.model_path, derivative=not self.sp_only, precision=precision)
         self._model = self._model.to(self._runtime_device)
 
     @staticmethod
@@ -163,7 +177,7 @@ class TorchMDNetWorker(TorchBackedMLIPWorker):
             raise ValueError(f"Element '{exc.args[0]}' not supported by TorchMD backend") from exc
 
         types = self._torch.tensor(atomtypes, dtype=self._torch.long, device=self._runtime_device)
-        positions = self._torch.tensor(coords, dtype=self._torch.float32, device=self._runtime_device)
+        positions = self._torch.tensor(coords, dtype=self._torch_geom_precision, device=self._runtime_device)
 
         # Calculate
         result = self._model.forward(types, positions)
@@ -332,6 +346,8 @@ class FairchemWorker(TorchBackedMLIPWorker):
 ################################################################################
 
 class FennolWorker(MLIPWorker):
+    supports_precision = True
+
     def load(self) -> None:
         import ase.units
         from fennol.ase import FENNIXCalculator
@@ -342,10 +358,12 @@ class FennolWorker(MLIPWorker):
 
     def _predictor(self, charge: Optional[int]) -> Any:
         if charge not in self._predictor_cache:
+            precision_kwargs = {"use_float64": self.precision == "64"} if self.precision != "auto" else {}
             self._predictor_cache[charge] = self._calculator_cls(
                 model=self.model_path,
                 verbose=False,
                 total_charge=charge,
+                **precision_kwargs,
             )
         return self._predictor_cache[charge]
 
@@ -376,7 +394,6 @@ class FennolWorker(MLIPWorker):
 # Status: Works (not tested with gradients and gpu)
 #
 # Notes:
-# - TODO: Add precision flag / or kwargs for all worker types to handle this in a more generic way
 # - TODO: Add support for -anicc MACE models
 # - Very memory hungry due to cluster expansion (ig)
 # - Higher number of CPUs and memory recommended
@@ -384,12 +401,15 @@ class FennolWorker(MLIPWorker):
 ################################################################################
 
 class MACEWorker(TorchBackedMLIPWorker):
+    supports_precision = True
+
     def load(self) -> None:
         import ase.units
         import torch
 
         torch_device = self.setup_torch_runtime(torch)
         self._runtime_device = self.torch_calculator_device(torch_device)
+        self._default_dtype = f"float{self.precision}" if self.precision != "auto" else None
         self._predictor = self._get_predictor(self.model_path)
         self._ev_to_kcal = ase.units.mol / ase.units.kcal
 
@@ -397,17 +417,23 @@ class MACEWorker(TorchBackedMLIPWorker):
         import mace
         from mace.calculators import MACECalculator
         from mace.calculators import mace_polar, mace_off, mace_anicc, mace_omol, mace_mp
+        dtype_kwargs = {"default_dtype": self._default_dtype} if self._default_dtype else {}
 
         if model_name.endswith(".model"): # when downloaded .model files are used
-            return MACECalculator(model_paths=model_name, device=self._runtime_device)
+            return MACECalculator(model_paths=model_name, device=self._runtime_device, **dtype_kwargs)
         elif "polar" in model_name:
-            return mace_polar(model=model_name, device=self._runtime_device) #, return_raw_model=True, default_dtype=self.precision)
+            return mace_polar(model=model_name, device=self._runtime_device, **dtype_kwargs)
         elif "off" in model_name:
-            return mace_off(model=model_name, device=self._runtime_device)
+            return mace_off(model=model_name, device=self._runtime_device, **dtype_kwargs)
         elif "anicc" in model_name:
+            if self.precision != "auto":
+                raise ValueError(
+                    f"MACE ANI-CC does not support mlip_precision={self.precision}; "
+                    "use mlip_precision=auto"
+                )
             return mace_anicc(model=model_name, device=self._runtime_device)
         elif "omol" in model_name: # extra_large by default
-            return mace_omol(model="extra_large", device=self._runtime_device)
+            return mace_omol(model="extra_large", device=self._runtime_device, **dtype_kwargs)
         else:
             raise ValueError(f"Model name {model_name} does not match any known MACE model type")
 
@@ -451,6 +477,8 @@ class MACEWorker(TorchBackedMLIPWorker):
 ################################################################################
 
 class OrbitalWorker(TorchBackedMLIPWorker):
+    supports_precision = True
+
     def load(self) -> None:
         import ase.units
         import torch
@@ -458,7 +486,8 @@ class OrbitalWorker(TorchBackedMLIPWorker):
         from orb_models.common.utils import seed_everything
 
         self._runtime_device = self.setup_torch_runtime(torch)
-        self._predictor, self._atoms_adapter = self._get_predictor(self.model_path, precision="float32-high") # or "float32-highest" / "float64 
+        orb_precision = "float64" if self.precision == "64" else "float32-high"
+        self._predictor, self._atoms_adapter = self._get_predictor(self.model_path, precision=orb_precision)
         seed_everything(42)
         self._calculator_cls = ORBCalculator
         self._ev_to_kcal = ase.units.mol / ase.units.kcal
@@ -540,7 +569,7 @@ class MlatomWorker(MLIPWorker):
                     'unlimited_stack_size': True,
                     'nthreads': self.cpu_threads
                 } # TODO: 'solvent': 'water' (maybe it is just for AIQM2)
-            ) # for PLA15 dataset (with big structs) 400 works without displace
+            ) # for PLA15 dataset (with big structs) 400 works without displace, 500 works with displace
             predictor.warning=False # Suppress warnings
             self._predictor_initialized = True
         return predictor
@@ -578,18 +607,20 @@ class MlatomWorker(MLIPWorker):
 # Status: Works (not tested with gradients and gpu)
 #
 # Notes:
-#
+# - Small graph inputs share padded shapes to limit JAX compilation memory
 #
 ################################################################################
 
 class So3lrWorker(MLIPWorker):
+    supports_precision = True
+
     def load(self) -> None:
         import ase.units
         import numpy as np
         import jax
         jax.config.update("jax_enable_x64", True)
 
-        self._precision = np.float64
+        self._precision = np.float32 if self.precision == "32" else np.float64
         self._ev_to_kcal = ase.units.mol / ase.units.kcal
 
     def _get_predictor(self, model_name: Optional[str], precision: Any) -> Any:
@@ -614,6 +645,11 @@ class So3lrWorker(MLIPWorker):
         atoms.info.update({"charge": charge, "spin": 1})
 
         if graph_mode:
+            if self.precision != "auto":
+                raise ValueError(
+                    "SO3LR graph mode uses the CLI's float32 model precision; "
+                    f"mlip_precision={self.precision} is unsupported; use mlip_precision=auto"
+                )
             return self._calculate_graph(atoms, gradients)
         
         # Add calculator
@@ -663,9 +699,18 @@ class So3lrWorker(MLIPWorker):
                 ))
             graph, lr_data = ASE_to_jraph(atoms, cutoff=4.5, cutoff_lr=1000.0)
             n = len(atoms)
+            n_node = n + 1
+            n_edge = len(graph.receivers) + 1
+            n_pairs = int(lr_data["n_pairs"][0]) + 1
+            # Small fragments otherwise produce a new JAX compilation for nearly
+            # every graph. Reuse padded shapes without enlarging protein graphs.
+            if n <= 128:
+                n_node = 1 << (n_node - 1).bit_length()
+                n_edge = 1 << (n_edge - 1).bit_length()
+                n_pairs = 1 << (n_pairs - 1).bit_length()
             batch, lr_batch = next(dynamically_batch_with_lr(
-                [(graph, lr_data)], n_node=n + 1, n_edge=len(graph.receivers) + 1,
-                n_graph=2, n_pairs=int(lr_data["n_pairs"][0]) + 1,
+                [(graph, lr_data)], n_node=n_node, n_edge=n_edge,
+                n_graph=2, n_pairs=n_pairs,
             ))
             output = jax.block_until_ready(self._graph_predictor(graph_to_batch_fn(batch, lr_batch)))
             energy = float(output["energy"][0]) * self._ev_to_kcal

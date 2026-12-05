@@ -2,6 +2,7 @@
 
 ### Keywords:
 - `zmq` tested only minimally - but should be faster than http
+- `precision`: Set `mlip_precision: auto` (the default), `mlip_precision: '32'`, or `mlip_precision: '64'` to request model computation precision. `auto` keeps each backend's existing behavior. TorchMD, MACE (`.model`, POLAR, OFF, and OMOL), Orbital, FeNNol, and SO3LR support explicit precision; Orbital maps `32` to its `float32-high` mode. SO3LR graph mode keeps the CLI's float32 model precision and requires `auto`. MACE ANI-CC and other backends without a precision setting fail at worker startup if given `32` or `64`; use `auto` for those models.
 
 
 ### Backends:

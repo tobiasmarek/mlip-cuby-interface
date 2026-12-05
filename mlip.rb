@@ -108,6 +108,7 @@ module InterfaceMlip
 			"--backend", @mlip_backend.to_s,
 			"--model", @mlip_model_path,
 			"--device", device,
+			"--precision", @settings[:mlip_precision].to_s.strip,
 		]
 
 		command << "--sp-only" if @settings[:mlip_sp_only]

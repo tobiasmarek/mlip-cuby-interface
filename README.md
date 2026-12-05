@@ -108,3 +108,13 @@ Ruby (`mlip.rb`) acts only as a manager:
 5. Return energies in *kcal/mol* and forces in *kcal/mol/Å*. Use `ase.units` for unit conversions when needed.
 
 6. Add the derived backend name to [`keywords.yaml`](keywords.yaml). No import or registry change in `mlip_worker_server.py` is required.
+
+## Integration tests
+
+Run `pytest tests/`. The tests launch Cuby4 in local Conda environments,
+evaluate the A24 water dimer with each worker, exercise small S66, PLA15, and
+PLFrag547 inputs, and compare HTTP and ZMQ interaction energies for three S66
+dimers. The Cuby inputs are embedded in `test_interaction_energy.py` and
+`test_dataset_and_transport.py`; `test_precision.py` checks precision
+validation and model-loading arguments. Cases without the required environment
+or model file skip.

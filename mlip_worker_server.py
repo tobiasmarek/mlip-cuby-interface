@@ -145,6 +145,7 @@ def build_worker(
     sp_only: bool,
     cpu_threads: int,
     cuda_memory_fraction: Optional[float],
+    precision: str,
 ) -> mlip_workers.MLIPWorker:
     backend_name = backend.lower()
     
@@ -154,6 +155,7 @@ def build_worker(
         sp_only=sp_only,
         cpu_threads=cpu_threads,
         cuda_memory_fraction=cuda_memory_fraction,
+        precision=precision,
     )
 
 
@@ -165,6 +167,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--device", default="auto")
+    parser.add_argument("--precision", default="auto", choices=["auto", "32", "64"])
     parser.add_argument("--cpu-threads", type=int, default=0)
     parser.add_argument("--memory-limit-gb", type=float, default=0, help="Limit total memory usage to this many GB")
     parser.add_argument("--cuda-memory-fraction", type=float, default=None)
@@ -220,6 +223,7 @@ def main() -> int:
         sp_only=args.sp_only,
         cpu_threads=args.cpu_threads,
         cuda_memory_fraction=args.cuda_memory_fraction,
+        precision=args.precision,
     )
     worker.load()
 

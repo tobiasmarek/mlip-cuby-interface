@@ -34,6 +34,16 @@ keywords:
     default_value: "cuda"
   #: Device selector for the worker ("cpu", "cuda", "cuda:1", "auto")
 
+  :mlip_precision: !ruby/object:SettingsKeyword
+    convert_to: :string
+    when_not_present: :default
+    default_value: "auto"
+    allowed_values:
+      - "auto"
+      - "32"
+      - "64"
+  #: Model computation precision where supported; "auto" keeps the backend default
+
   :mlip_cpu_threads: !ruby/object:SettingsKeyword
     convert_to: :integer
     when_not_present: :default
