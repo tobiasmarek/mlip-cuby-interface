@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import abc
 import io
+from pathlib import Path
 import faulthandler, sys
 faulthandler.enable(file=sys.stderr, all_threads=True)
 
@@ -13,6 +14,7 @@ class MLIPWorker(abc.ABC):
     """Abstract model worker API shared by all backends."""
 
     supports_precision = False
+    supports_solvent = False
 
     def __init__(
         self,
@@ -22,6 +24,7 @@ class MLIPWorker(abc.ABC):
         cpu_threads: int = 0,
         cuda_memory_fraction: Optional[float] = None,
         precision: str = "auto",
+        solvent: Optional[str] = None,
     ) -> None:
         self.model_path = model_path
         self.device = device
@@ -36,12 +39,21 @@ class MLIPWorker(abc.ABC):
                 f"{type(self).__name__} does not support mlip_precision={precision}; "
                 "use mlip_precision=auto"
             )
+        self.solvent = self.resolve_solvent(model_path, solvent)
         # TODO: Add unit conversion here?
         # TODO: Add restrictions on allowed elements here?
         # TODO: Add versions to each worker
         # Notes:
         # - Removed: charge: Optional[int] = None to charge: int
         # - Removed: int(charge) to just charge (because we suppose charge: int)
+
+    @classmethod
+    def resolve_solvent(cls, model_path: str, solvent: Optional[str]) -> Optional[str]:
+        """Return the effective solvent for a model and a raw solvent setting."""
+        solvent = (solvent or "").strip().lower() or None
+        if solvent is not None and not cls.supports_solvent:
+            raise ValueError(f"{cls.__name__} does not support mlip_solvent")
+        return solvent
 
     @abc.abstractmethod
     def load(self) -> None:
@@ -214,16 +226,39 @@ class TorchMDNetWorker(TorchBackedMLIPWorker):
 ################################################################################
 
 class AimnetWorker(TorchBackedMLIPWorker):
+    supports_solvent = True
+    _cpcm_checkpoint = "b973c_cpcm_ens_f.jpt"
+
+    @classmethod
+    def resolve_solvent(cls, model_path: str, solvent: Optional[str]) -> Optional[str]:
+        solvent = super().resolve_solvent(model_path, solvent)
+        if Path(model_path).name == cls._cpcm_checkpoint:
+            if solvent not in (None, "water"):
+                raise ValueError("AIMNet2-CPCM only supports water")
+            return "water"
+        if solvent is not None and model_path not in ("aimnet2_2025", "aimnet2-2025"):
+            raise ValueError("AnySolv requires mlip_model=aimnet2_2025")
+        return solvent
+
     def load(self) -> None:
         import ase.units
         import torch
 
         torch_device = self.setup_torch_runtime(torch)
+        self._runtime_device = torch_device
+        self._ev_to_kcal = ase.units.mol / ase.units.kcal
+
+        self._use_cpcm = Path(self.model_path).name == self._cpcm_checkpoint
+        if self._use_cpcm:
+            self._cpcm_model = torch.jit.load(self.model_path, map_location=torch_device).eval()
+            return
 
         self._electrostatics = None # "dsf" or "ewald" or None to disable long-range electrostatics
-        self._runtime_device = self.torch_calculator_device(torch_device)
         self._aimnet_predict_eager = torch.compiler.disable(recursive=True, reason="AIMNet eager-only workaround")(self._aimnet_predict)
-        self._ev_to_kcal = ase.units.mol / ase.units.kcal
+        if self.solvent is None:
+            self._runtime_device = self.torch_calculator_device(torch_device)
+        else:
+            self._load_anysolv()
 
     def _get_predictor(self, model_name: str) -> Any:
         from aimnet.calculators import AIMNet2Calculator
@@ -264,12 +299,14 @@ class AimnetWorker(TorchBackedMLIPWorker):
             "charge": float(charge),
         }
 
-        # Add calculator
-        calc = self._get_predictor(self.model_path)
-
-        # Calculate
-        with self._torch.compiler.set_stance("force_eager"):
-            results = self._aimnet_predict_eager(calc, data, gradients)
+        if self._use_cpcm:
+            results = self._cpcm_predict(data)
+        else:
+            calc = self._get_predictor(self.model_path)
+            with self._torch.compiler.set_stance("force_eager"):
+                results = self._aimnet_predict_eager(calc, data, gradients)
+                if self.solvent is not None:
+                    self._add_solvation(atoms, charge, gradients, results)
 
         energy_kcal = float(results["energy"] * self._ev_to_kcal)
         payload: Dict[str, Any] = {"energy": energy_kcal, "forces": None}
@@ -279,6 +316,46 @@ class AimnetWorker(TorchBackedMLIPWorker):
             payload["forces"] = forces.tolist()
 
         return payload
+
+    def _cpcm_predict(self, data):
+        torch = self._torch
+        device = self._runtime_device
+        model_input = {
+            "coord": torch.as_tensor(data["coord"], dtype=torch.float32, device=device).unsqueeze(0),
+            "numbers": torch.as_tensor(data["numbers"], dtype=torch.int64, device=device).unsqueeze(0),
+            "charge": torch.tensor([data["charge"]], dtype=torch.float32, device=device),
+        }
+        with torch.enable_grad():
+            result = self._cpcm_model(model_input)
+        return {
+            "energy": result["energy"].detach().reshape(()),
+            "forces": result["forces"].detach().reshape(-1, 3),
+        }
+
+    def _load_anysolv(self) -> None:
+        try:
+            from anysolv import predict_solvation_energy
+            from anysolv.solvent import get_solvent_vector
+        except ImportError as exc:
+            raise ImportError("AIMNet implicit solvation requires anysolv==0.1.0") from exc
+
+        get_solvent_vector(self.solvent)
+        self._anysolv = predict_solvation_energy
+
+    def _add_solvation(self, atoms, charge, gradients, results):
+        energy, forces = self._anysolv(
+            (atoms.numbers, atoms.positions),
+            charge=charge,
+            spin=1,
+            solvent=self.solvent,
+            checkpoint="model_compact",
+            device=self._runtime_device,
+        )
+        results["energy"] = results["energy"].detach().double() + energy
+        if gradients:
+            base_forces = results["forces"]
+            correction = self._torch.as_tensor(forces, dtype=base_forces.dtype, device=base_forces.device)
+            results["forces"] = base_forces + correction
 
 
 ################################################################################
@@ -458,7 +535,7 @@ class MACEWorker(TorchBackedMLIPWorker):
             payload["forces"] = forces.tolist()
 
         return payload
-    
+
 
 ################################################################################
 #
@@ -499,6 +576,8 @@ class OrbitalWorker(TorchBackedMLIPWorker):
             return pretrained.orb_v3_conservative_omol(device=self._runtime_device, precision=precision)
         elif model_name == "orb-v3-direct-omol":
             return pretrained.orb_v3_direct_omol(device=self._runtime_device, precision=precision)
+        elif model_name == "orbmol-v2":
+            return pretrained.orbmol_v2(device=self._runtime_device, precision=precision)
         else:
             # Fallback for materials if you really intended to use them, but warn the user
             print(f"Warning: Loading generic/material model {model_name}. Charge might be ignored.")
@@ -538,12 +617,21 @@ class OrbitalWorker(TorchBackedMLIPWorker):
 # Status: Works (not tested with gradients and gpu)
 #
 # Notes:
-# - Fails to converge for some structures (more etemp or less acc helps)
+# - Fails to converge for some structures (more etemp -  300 kelvin is the default, or less acc helps)
 # - Needs Aitomic addon for AIQM3 access
 #
 ################################################################################
 
 class MlatomWorker(MLIPWorker):
+    supports_solvent = True
+
+    @classmethod
+    def resolve_solvent(cls, model_path: str, solvent: Optional[str]) -> Optional[str]:
+        solvent = super().resolve_solvent(model_path, solvent)
+        if solvent is not None and model_path.upper() not in ("AIQM2", "AIQM3"):
+            raise ValueError("MLatom implicit solvation requires mlip_model=AIQM2 or AIQM3")
+        return solvent
+
     def load(self) -> None:
         import ase.units
         import aitomic as ml
@@ -562,13 +650,16 @@ class MlatomWorker(MLIPWorker):
             predictor.select_optimal(molecule=atoms) #,nCPUs=1,time_budget='1min') # TODO
             self._predictor_initialized = True
         else:
+            baseline_kwargs = {
+                'etemp': 400,
+                'unlimited_stack_size': True,
+                'nthreads': self.cpu_threads,
+            }
+            if self.solvent is not None:
+                baseline_kwargs["solvent"] = self.solvent
             predictor = self._mlip_module.models.methods(
                 method=model_name,
-                baseline_kwargs={
-                    'etemp': 400,
-                    'unlimited_stack_size': True,
-                    'nthreads': self.cpu_threads
-                } # TODO: 'solvent': 'water' (maybe it is just for AIQM2)
+                baseline_kwargs=baseline_kwargs,
             ) # for PLA15 dataset (with big structs) 400 works without displace, 500 works with displace
             predictor.warning=False # Suppress warnings
             self._predictor_initialized = True

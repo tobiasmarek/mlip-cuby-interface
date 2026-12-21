@@ -36,6 +36,7 @@ module InterfaceMlip
 	
 	# Server Class Variables
 	@@mlip_worker_id = nil
+	@@mlip_worker_config = nil
     @@mlip_port = nil
 
 	# Bridge Class Variables
@@ -50,10 +51,18 @@ module InterfaceMlip
 		@mlip_model_path = @settings[:mlip_model].to_s.strip # Check if file exists? (wouldn't handle model names)
 		@mlip_backend = @settings[:mlip_backend].to_s.strip.downcase.to_sym
 		@mlip_transport = @settings[:mlip_server].to_s.strip.downcase
+		worker_config = {
+			"backend" => @mlip_backend.to_s,
+			"model" => @mlip_model_path,
+			"solvent" => @settings[:mlip_solvent].to_s,
+		}
 
 		if @@mlip_worker_id
-            return # Check whether worker is already running
-        end
+			if @@mlip_worker_config != worker_config
+				mlip_bridge_request(worker_config.merge("cmd" => "check_solvent_config"), DEFAULT_TIMEOUT)
+			end
+			return
+		end
 
 		if @mlip_transport == "zmq"
 			mlip_check_python_module("zmq")
@@ -63,6 +72,7 @@ module InterfaceMlip
 
 		begin
 			@@mlip_worker_id = Process.spawn(mlip_worker_env, *mlip_worker_command)
+			@@mlip_worker_config = worker_config
 			mlip_wait_for_worker_port
 			mlip_start_bridge
 			mlip_wait_for_worker
@@ -109,6 +119,7 @@ module InterfaceMlip
 			"--model", @mlip_model_path,
 			"--device", device,
 			"--precision", @settings[:mlip_precision].to_s.strip,
+			"--solvent=#{@settings[:mlip_solvent]}",
 		]
 
 		command << "--sp-only" if @settings[:mlip_sp_only]
@@ -333,6 +344,7 @@ module InterfaceMlip
         end
 
         # Reset variables
+        @@mlip_worker_config = nil
         @@mlip_bridge_in = nil
         @@mlip_bridge_out = nil
         @@mlip_bridge_err = nil

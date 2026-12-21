@@ -28,6 +28,12 @@ keywords:
     default_value: ""
   #: Model name or file with the model (.ckpt, pt2, pt, ...)
 
+  :mlip_solvent: !ruby/object:SettingsKeyword
+    convert_to: :string
+    when_not_present: :default
+    default_value: ""
+  #: Implicit solvent name; empty means no solvent or the model's default
+
   :mlip_device: !ruby/object:SettingsKeyword
     convert_to: :string
     when_not_present: :default

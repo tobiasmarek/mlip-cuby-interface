@@ -36,14 +36,14 @@ mlip_cpu_threads: 8
 | Backend  | Models tested          | Status                       |
 |----------|------------------------|------------------------------|
 | amp      | AMP-BMS                | :warning: capped H-H failure |
-| aimnet   | AIMNet2(2025)          | :white_check_mark: working   |
+| aimnet   | AIMNet2 models         | :white_check_mark: working   |
 | fairchem | UMA models             | :white_check_mark: working   |
 | fennol   | FeNNix-BIO1 models     | :white_check_mark: working   |
 | mace     | MACE-POLAR-1 models    | :white_check_mark: working   |
 | mlatom   | AIQM2, AIQM3           | :white_check_mark: working   |
 | nequip   | NequIP, Allegro models | :white_check_mark: working   |
-| orbital  | ORB-V3 series          | :white_check_mark: working   |
-| so3lr    | SO3LR                  | :white_check_mark: working   |
+| orbital  | Orb-v3, OrbMol-v2      | :white_check_mark: working   |
+| so3lr    | SO3LR, SO3LR Tauri     | :white_check_mark: working   |
 | torchmd  | PM6-ML                 | :white_check_mark: working   |
 | ubio     | UBio-MolFM             | :white_check_mark: working   |
 
@@ -73,6 +73,16 @@ method: mlip
 mlip_backend: so3lr
 mlip_model: so3lr
 ```
+
+## Implicit solvent
+
+| `mlip_backend` | `mlip_model` | `mlip_solvent` | Requirements |
+|----------------|--------------|----------------|--------------|
+| `mlatom` | `AIQM2` | `water` | DFT-D4 executable via `dftd4bin` |
+| `mlatom` | `AIQM3` | `water` | simple-dftd3 executable via `dftd3bin` |
+| `aimnet` | Path to [`b973c_cpcm_ens_f.jpt`](https://github.com/isayevlab/ligand-strain-aimnet2/tree/main/models) | `water` (default) | AIMNet environment |
+| `aimnet` | `aimnet2_2025` | `water` | `anysolv==0.1.0` in the AIMNet environment |
+
 
 ## Files
 
@@ -116,5 +126,7 @@ evaluate the A24 water dimer with each worker, exercise small S66, PLA15, and
 PLFrag547 inputs, and compare HTTP and ZMQ interaction energies for three S66
 dimers. The Cuby inputs are embedded in `test_interaction_energy.py` and
 `test_dataset_and_transport.py`; `test_precision.py` checks precision
-validation and model-loading arguments. Cases without the required environment
-or model file skip.
+validation and model-loading arguments. `test_solvent.py` checks the solvated
+2CET fragment. Set `MLIP_AIMNET_CPCM_MODEL` to the published checkpoint path
+and make AnySolv available in `aimnet2` to run both AIMNet solvent cases.
+Cases without the required environment or model file skip.

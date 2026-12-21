@@ -43,6 +43,12 @@ class WorkerService:
         if cmd == "ping":
             return {"status": "ok", "result": "OK"}, False
 
+        if cmd == "check_solvent_config":
+            error = self._solvent_config_error(request)
+            if error is not None:
+                return {"status": "error", "error": error}, False
+            return {"status": "ok", "result": "OK"}, False
+
         if cmd == "calculate":
             xyz = request.get("xyz")
             if not isinstance(xyz, str):
@@ -64,6 +70,24 @@ class WorkerService:
             return {"status": "ok", "result": "bye"}, True
 
         return {"status": "error", "error": f"Unknown command: {cmd}"}, False
+
+    def _solvent_config_error(self, request: dict[str, Any]) -> Optional[str]:
+        backend, model, solvent = (request.get(key) for key in ("backend", "model", "solvent"))
+        if not all(isinstance(value, str) for value in (backend, model, solvent)):
+            return "Invalid worker configuration"
+        worker_class = WORKER_CLASSES.get(backend)
+        if worker_class is None:
+            return f"Unknown backend: {backend}"
+        try:
+            solvent = worker_class.resolve_solvent(model, solvent)
+        except ValueError as exc:
+            return str(exc)
+        if solvent is not None or self._worker.solvent is not None:
+            if (worker_class, model, solvent) != (
+                type(self._worker), self._worker.model_path, self._worker.solvent
+            ):
+                return "Conflicting model or solvent settings for the running worker"
+        return None
 
 
 class TransportServer(abc.ABC):
@@ -146,6 +170,7 @@ def build_worker(
     cpu_threads: int,
     cuda_memory_fraction: Optional[float],
     precision: str,
+    solvent: Optional[str] = None,
 ) -> mlip_workers.MLIPWorker:
     backend_name = backend.lower()
     
@@ -156,6 +181,7 @@ def build_worker(
         cpu_threads=cpu_threads,
         cuda_memory_fraction=cuda_memory_fraction,
         precision=precision,
+        solvent=solvent,
     )
 
 
@@ -168,6 +194,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--precision", default="auto", choices=["auto", "32", "64"])
+    parser.add_argument("--solvent", help="Implicit solvent name")
     parser.add_argument("--cpu-threads", type=int, default=0)
     parser.add_argument("--memory-limit-gb", type=float, default=0, help="Limit total memory usage to this many GB")
     parser.add_argument("--cuda-memory-fraction", type=float, default=None)
@@ -224,6 +251,7 @@ def main() -> int:
         cpu_threads=args.cpu_threads,
         cuda_memory_fraction=args.cuda_memory_fraction,
         precision=args.precision,
+        solvent=args.solvent,
     )
     worker.load()
 
