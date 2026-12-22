@@ -241,8 +241,11 @@ class AimnetWorker(TorchBackedMLIPWorker):
         return solvent
 
     def load(self) -> None:
+        from importlib.metadata import version
+
         import ase.units
         import torch
+        from packaging.version import Version
 
         torch_device = self.setup_torch_runtime(torch)
         self._runtime_device = torch_device
@@ -259,6 +262,13 @@ class AimnetWorker(TorchBackedMLIPWorker):
             self._runtime_device = self.torch_calculator_device(torch_device)
         else:
             self._load_anysolv()
+
+        # Older AIMNet releases can retain neighbor-list state across structures.
+        self._predictor = (
+            self._get_predictor(self.model_path)
+            if Version(version("aimnet")) >= Version("0.2.5")
+            else None
+        )
 
     def _get_predictor(self, model_name: str) -> Any:
         from aimnet.calculators import AIMNet2Calculator
@@ -302,7 +312,9 @@ class AimnetWorker(TorchBackedMLIPWorker):
         if self._use_cpcm:
             results = self._cpcm_predict(data)
         else:
-            calc = self._get_predictor(self.model_path)
+            calc = self._predictor
+            if calc is None:
+                calc = self._get_predictor(self.model_path)
             with self._torch.compiler.set_stance("force_eager"):
                 results = self._aimnet_predict_eager(calc, data, gradients)
                 if self.solvent is not None:
